@@ -115,8 +115,7 @@ class GeminiScraper:
         
         print("Janela de login aberta. Faça o login. Feche a janela quando terminar.")
         try:
-            # Aguarda a página ser fechada pelo usuário (evento 'close')
-            await page.wait_for_event("close", timeout=0)  # timeout=0 significa aguardar indefinidamente
+            await page.wait_for_event("close", timeout=0)
         except Exception as e:
             print(f"A janela foi fechada ou algo ocorreu: {e}")
             
@@ -139,30 +138,32 @@ class GeminiScraper:
         await self.initialize(profile_name=new_profile_name)
 
     async def new_chat(self):
-        """Força o Gemini a iniciar uma nova conversa limpa saindo e voltando para a página."""
+        """Inicia uma nova conversa clicando fisicamente no botão de 'Novo chat' na interface."""
         if not getattr(self, 'is_logged_in', False):
-            # Se não estiver logado, agora ele vai estourar um erro no terminal para a gente saber
             raise Exception("Erro: O perfil não está logado no Gemini.")
             
-        print("Iniciando uma nova conversa limpa no Gemini (forçando reload da página)...")
+        print("Iniciando uma nova conversa limpa no Gemini (Buscando botão na tela)...")
         
-        # TRUQUE: Vai para uma página em branco para quebrar a sessão do chat atual
-        await self.page.goto("about:blank")
-        await asyncio.sleep(1) # Pausa rápida de 1 segundo
-        
-        # Volta para o Gemini. Isso força o site a carregar uma conversa do zero.
-        await self.page.goto("https://gemini.google.com/app", wait_until="domcontentloaded")
-        
-        # Aguarda a caixa de texto carregar novamente para confirmar que está pronto
+        try:
+            # Procura pelo botão de Nova Conversa (geralmente é um link com href="/app" no topo)
+            new_chat_btn = self.page.locator('a[href="/app"]').first
+            
+            if await new_chat_btn.is_visible(timeout=5000):
+                print("Botão 'Novo Chat' encontrado! Clicando...")
+                await new_chat_btn.click()
+                await asyncio.sleep(2) # Dá tempo para a tela limpar
+            else:
+                print("Botão não visível, forçando recarregamento pesado via URL...")
+                await self.page.goto("https://gemini.google.com/app", wait_until="networkidle")
+        except Exception as e:
+            print(f"Aviso ao clicar em novo chat: {e}. Forçando reload...")
+            await self.page.goto("https://gemini.google.com/app", wait_until="networkidle")
+
+        # Aguarda a caixa de texto carregar novamente
         input_selector = 'div[contenteditable="true"]'
         await self.page.wait_for_selector(input_selector, timeout=15000)
         self.request_count = 0
         print("Nova conversa pronta para uso!")
-        
-        # Aguarda o input carregar novamente
-        input_selector = 'div[contenteditable="true"]'
-        await self.page.wait_for_selector(input_selector, timeout=15000)
-        self.request_count = 0
 
     async def ask_gemini(self, prompt: str, is_stateless: bool = True) -> str:
         if not getattr(self, 'is_logged_in', False):
@@ -184,7 +185,6 @@ class GeminiScraper:
         
         print(f"Limpando e enviando prompt (Stateless: {is_stateless}) | Tamanho: {len(final_prompt)} chars...")
         
-        # Espera a caixa de texto estar visível e clica para focar
         await self.page.wait_for_selector(input_selector, state="visible")
         await self.page.click(input_selector)
         await self.page.fill(input_selector, "")
@@ -193,11 +193,10 @@ class GeminiScraper:
         await self.page.fill(input_selector, final_prompt)
         await asyncio.sleep(0.5)
         
-        # TRUQUE 1: Dá um "Espaço" para forçar o React/JavaScript da página a habilitar o botão de Enviar
+        # Dá um "Espaço" para forçar o botão de Enviar a acender
         await self.page.press(input_selector, "Space")
         await asyncio.sleep(0.5)
         
-        # Captura o texto da última resposta antes de enviar a nova pergunta
         old_last_text = ""
         try:
             old_responses = await self.page.locator('message-content').all_inner_texts()
@@ -206,37 +205,39 @@ class GeminiScraper:
         except Exception:
             pass
 
-        # TRUQUE 2: Pressiona Enter para enviar
-        await self.page.press(input_selector, "Enter")
-        await asyncio.sleep(1.5) # Dá 1.5s para a página processar o clique
-        
-        # SISTEMA ANTI-FALHA: O Gemini realmente enviou? (A caixa deveria estar vazia)
+        # TRUQUE NOVO: Em vez de só dar Enter, vamos caçar a setinha de Enviar e clicar nela.
         try:
-            caixa_texto = await self.page.locator(input_selector).inner_text()
-            if caixa_texto.strip() != "":
-                print("[!] O Gemini ignorou o 'Enter'. Tentando forçar o envio...")
+            # Procura o botão de enviar (setinha)
+            send_button = self.page.locator('button[aria-label*="nviar"], button[aria-label*="Send"], button[mattooltip*="Send"]').first
+            if await send_button.is_visible(timeout=2000):
+                print("Clicando na setinha de Enviar...")
+                await send_button.click()
+            else:
+                print("Setinha não encontrada, usando a tecla Enter...")
+                await self.page.press(input_selector, "Enter")
+        except Exception:
+            await self.page.press(input_selector, "Enter")
+            
+        await asyncio.sleep(1.5) 
+        
+        # SISTEMA ANTI-FALHA DUPLO
+        try:
+            caixa_texto = await self.page.locator(input_selector).text_content()
+            if caixa_texto and caixa_texto.strip() != "":
+                print("[!] O Gemini ignorou o envio inicial. Forçando envio repetido...")
                 await self.page.press(input_selector, "Enter")
                 await asyncio.sleep(1)
-                
-                # Se persistir, tenta achar o botão físico e clicar nele
-                caixa_texto_retry = await self.page.locator(input_selector).inner_text()
-                if caixa_texto_retry.strip() != "":
-                    print("[!] Procurando o botão físico de Enviar...")
-                    send_button = self.page.locator('button[aria-label*="enviar"], button[aria-label*="Send"], button[mattooltip*="Send"]').first
-                    if await send_button.is_visible():
-                        await send_button.click()
         except Exception as e:
-            print(f"Aviso na verificação de envio: {e}")
+            pass
 
         print("Aguardando geração da resposta (modo dinâmico e rápido)...")
         
         last_text = ""
         unchanged_count = 0
-        max_attempts = 600 # Timeout máximo de 300 segundos (5 minutos)
+        max_attempts = 400 
         
         for _ in range(max_attempts):
             try:
-                # Verifica se houve limite
                 body_text = await self.page.locator('body').inner_text()
                 body_lower = body_text.lower()
                 if "atingiu o limite" in body_lower or "reached your limit" in body_lower or "excedeu" in body_lower or "limite do gemini" in body_lower:
@@ -245,7 +246,6 @@ class GeminiScraper:
 
                 responses = await self.page.locator('message-content').all_inner_texts()
                 if not responses:
-                    # Fallback genérico
                     responses = await self.page.locator('.model-response-text').all_inner_texts()
                 
                 if responses:
@@ -267,4 +267,4 @@ class GeminiScraper:
         if last_text:
             return last_text
             
-        return "Erro: Tempo limite atingido ao aguardar a geração da resposta."
+        return "Erro: Tempo limite atingido ao aguardar a geração da resposta. O site congelou."
